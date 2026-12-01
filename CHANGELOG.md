@@ -16,7 +16,21 @@ curl -fsSL https://raw.githubusercontent.com/mjz1/rstudio-ood/main/install.sh | 
 
 ## [Unreleased]
 
-_Nothing yet._
+### Changed
+
+- **`sync_images --sync` pulls stale images in parallel**, one sbatch job
+  per R version, instead of one job pulling them back to back (a full
+  four-image sync took 34 minutes). Each version has its own lock, so a
+  second sync never pulls the same version twice, and the shared
+  `rstudio-latest.sif` symlink and `images.json` are rewritten under a
+  directory-wide lock. `--watch` follows every job.
+
+### Fixed
+
+- **Image syncs were OOM-killed at the default 8 GB.** Converting a current
+  image to SIF peaks at about 25 GB, so the job died mid-conversion; the
+  live image was left untouched, but nothing synced. The default
+  (`RSTUDIO_SYNC_MEM`) is now 32G.
 
 ## [1.1.1] - 2026-09-21
 

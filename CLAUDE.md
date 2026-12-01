@@ -98,8 +98,11 @@ an unreleased commit in every future user's install. Therefore:
   (`sync-images.sh [--sync]`) -- a scheduled variant was tried and dropped.
 - Login nodes must not run compute. `sync-images.sh` splits this deliberately:
   the digest check is three HTTP HEAD requests and runs anywhere; the ~2 GB pull
-  plus squashfs conversion is submitted with `sbatch`. If `$SLURM_JOB_ID` is
-  already set it runs inline instead.
+  plus squashfs conversion is submitted with `sbatch`, one job per stale R
+  version so they run in parallel (per-version `.sync-<ver>.lock`; the shared
+  `rstudio-latest.sif` symlink and `images.json` are rewritten under
+  `.sync.lock`). Each conversion peaks at ~25 GB RSS, hence the 32G default.
+  If `$SLURM_JOB_ID` is already set it runs inline instead.
 
 ## Nothing may be hard-coded to one user, lab, or cluster
 

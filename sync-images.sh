@@ -9,10 +9,11 @@
 #
 #   sync-images.sh                  check; on a terminal, offers to pull if stale
 #   sync-images.sh --check          the same, said explicitly (for scripts)
-#   sync-images.sh --sync           pull stale images (submits an sbatch job)
+#   sync-images.sh --sync           pull stale images (one sbatch job per version,
+#                                   run in parallel)
 #   sync-images.sh --sync --local   pull inline, for use inside an allocation
 #   sync-images.sh --sync 4.6       restrict to specific R versions
-#   sync-images.sh --watch          follow the running/submitted sync job's log
+#   sync-images.sh --watch          follow the running/submitted sync jobs' logs
 #   sync-images.sh --image-dir P    one-off target for THIS run (config unchanged;
 #                                   re-run install.sh to move images permanently)
 #   sync-images.sh --manifest       rebuild images.json from what is on disk
@@ -58,9 +59,16 @@ read -r -a VERSIONS <<<"${RSTUDIO_VERSIONS:-4.3 4.4 4.5 4.6}"
 SBATCH_PARTITION="${RSTUDIO_SYNC_PARTITION:-cpushort}"
 SBATCH_TIME="${RSTUDIO_SYNC_TIME:-02:00:00}"
 SBATCH_CPUS="${RSTUDIO_SYNC_CPUS:-2}"
-SBATCH_MEM="${RSTUDIO_SYNC_MEM:-8G}"
+# Per job, and each job pulls ONE image. Converting an image to SIF peaked at
+# ~25 GB RSS (2026-12, job 16028457); 8G was OOM-killed mid-mksquashfs.
+SBATCH_MEM="${RSTUDIO_SYNC_MEM:-32G}"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+
+# Names this process's partial pulls. Parallel sync jobs share the image dir
+# but run on different nodes, where a bare $$ can collide -- and the EXIT
+# trap deletes by this token, so a collision would delete another job's pull.
+RUN_TOKEN="${SLURM_JOB_ID:-$(hostname -s 2>/dev/null || echo h)}.$$"
 MANIFEST="$IMAGE_DIR/images.json"
 LOGDIR="$IMAGE_DIR/.sync-logs"
 
@@ -268,7 +276,7 @@ smoke_launch() { # smoke_launch <sif>
 pull_one() { # pull_one <ver> <digest> <repo-ref>
     local ver="$1" digest="$2" ref="$3"
     local target="$IMAGE_DIR/rstudio-$ver.sif"
-    local tmp="$IMAGE_DIR/.rstudio-$ver.$$.partial.sif"
+    local tmp="$IMAGE_DIR/.rstudio-$ver.$RUN_TOKEN.partial.sif"
 
     # The 8 GB directory literally named '~' in the image dir came from an
     # unexpanded tilde here. Set it explicitly, and skip the blob cache
@@ -374,14 +382,15 @@ _row() {  # _row <colour> <glyph> <ver> <status> <detail>
 ' "$1" "$2" "$C_R" "$3" "$1" "$4" "$C_R" "$5"
 }
 
-# The one sync job we ever run at a time, if it is queued or running now.
-# Echoes "<jobid> <state> <elapsed>"; empty when none.
-running_sync_job() {
+# Sync jobs queued or running now (one per R version being pulled).
+# Echoes "<jobid> <state> <elapsed>" per line; empty when none.
+running_sync_jobs() {
     command -v squeue >/dev/null 2>&1 || return 0
     # Excluding our OWN job id (not "any job") is what lets a human inside an
     # salloc still get job-awareness while the sbatch'd sync job never sees
     # itself and refuses to run.
-    squeue -h -u "$USER" -n rstudio-img-sync -o '%i %T %M' 2>/dev/null         | awk -v me="${SLURM_JOB_ID:-}" '$1 != me' | head -1
+    squeue -h -u "$USER" -n rstudio-img-sync -o '%i %T %M' 2>/dev/null \
+        | awk -v me="${SLURM_JOB_ID:-}" '$1 != me'
 }
 
 # --- commands -----------------------------------------------------------------
@@ -432,24 +441,44 @@ check() {
 }
 
 sync_local() {
-    local ver failed=""
-    exec 9>"$IMAGE_DIR/.sync.lock"
-    flock -n 9 || die "another sync holds $IMAGE_DIR/.sync.lock"
+    local ver failed="" busy="" fd
+    # Locking is per version, so the parallel per-version sbatch jobs (and an
+    # inline --local run beside them) never block each other -- but two runs
+    # can never pull the SAME version into the same name. A version another
+    # run holds is skipped, not failed: that run is already doing the work.
+    #
     # One canary-rejected version must not abandon the rest: pull_one returns
     # nonzero on a rejection (its hard `die`s still abort everything), the
     # loop continues, and the symlink + manifest are rebuilt for whatever DID
     # promote -- images.json must describe what is actually on disk. The
     # final die keeps the job loudly red.
     for ver in "$@"; do
+        exec {fd}>"$IMAGE_DIR/.sync-$ver.lock"
+        if ! flock -n "$fd"; then
+            warn "R $ver: another sync holds $IMAGE_DIR/.sync-$ver.lock; skipping"
+            busy="${busy:+$busy }$ver"
+            exec {fd}>&-
+            continue
+        fi
         pull_one "$ver" "${REMOTE_DIGEST[$ver]}" "${REMOTE_REF[$ver]}" \
             || failed="${failed:+$failed }$ver"
+        exec {fd}>&-
     done
+    # The symlink and images.json are shared by every version, so their
+    # rewrite is serialised across jobs. Blocking, not -n: each job must get
+    # its turn, and the critical section takes well under a second.
+    # rebuild_manifest reads every .info on disk, so whichever job goes last
+    # leaves a manifest that covers all of them.
+    exec 9>"$IMAGE_DIR/.sync.lock"
+    flock -w 300 9 || die "timed out waiting for $IMAGE_DIR/.sync.lock to update the manifest"
     update_latest_symlink
     rebuild_manifest
+    exec 9>&-
     [[ -z $failed ]] || die "canary-rejected, NOT installed: $failed (candidates kept as .rstudio-<ver>.*.rejected.sif in $IMAGE_DIR; delete them once inspected)"
+    [[ -z $busy ]] || note "skipped (held by another sync): $busy"
 }
 
-SYNC_JID=""
+declare -a SYNC_JIDS=()
 sync_sbatch() {
     mkdir -p "$LOGDIR"
     # The job cannot re-derive any of this: slurm runs a COPY of this script
@@ -464,40 +493,54 @@ sync_sbatch() {
            RSTUDIO_GHCR_REPO="$GHCR_REPO" RSTUDIO_DOCKER_REPO="$DOCKER_REPO" \
            RSTUDIO_KEEP_PREV="$KEEP_PREV" RSTUDIO_VERSIONS="${VERSIONS[*]}" \
            RSTUDIO_SINGULARITY="$SINGULARITY"
-    local jid
-    jid=$(sbatch --parsable \
-        --job-name=rstudio-img-sync \
-        --partition="$SBATCH_PARTITION" \
-        --time="$SBATCH_TIME" \
-        --cpus-per-task="$SBATCH_CPUS" \
-        --mem="$SBATCH_MEM" \
-        --output="$LOGDIR/sync-%j.log" \
-        "$SELF" --sync --local "$@")
-    SYNC_JID="$jid"
-    ok "submitted job $jid to pull: $*" >&2
-    log "    log: $LOGDIR/sync-$jid.log"
+    # One job per version, so the pulls (each a multi-GB download plus a
+    # squashfs build) run side by side instead of back to back.
+    local ver jid
+    for ver in "$@"; do
+        jid=$(sbatch --parsable \
+            --job-name=rstudio-img-sync \
+            --partition="$SBATCH_PARTITION" \
+            --time="$SBATCH_TIME" \
+            --cpus-per-task="$SBATCH_CPUS" \
+            --mem="$SBATCH_MEM" \
+            --output="$LOGDIR/sync-%j.log" \
+            "$SELF" --sync --local "$ver") || { warn "R $ver: sbatch failed; not submitted"; continue; }
+        SYNC_JIDS+=("$jid")
+        ok "submitted job $jid to pull R $ver" >&2
+        log "    log: $LOGDIR/sync-$jid.log"
+    done
+    (( ${#SYNC_JIDS[@]} )) || die "no sync job could be submitted"
 }
 
-# Follow a sync job: poll its state, tail its log once it exists, and re-check
-# when it leaves the queue. Ctrl-C detaches; the job is unaffected.
-watch_job() {
-    local jid="$1" logf="$LOGDIR/sync-$1.log" state prev="" tailpid=""
-    trap 'kill "$tailpid" 2>/dev/null; echo; note "detached -- job $jid continues; log: $logf"; exit 0' INT
+# Follow sync jobs: poll their state, tail each log once it exists, and
+# re-check when all have left the queue. Ctrl-C detaches; the jobs continue.
+watch_jobs() {
+    local jid state live tailpids=()
+    local -A prev=() tailed=()
+    trap 'kill "${tailpids[@]}" 2>/dev/null; echo; note "detached -- jobs ${*} continue; logs: $LOGDIR/sync-<jobid>.log"; exit 0' INT
     while :; do
-        state="$(squeue -h -j "$jid" -o '%T' 2>/dev/null || true)"
-        [[ -z $state ]] && break
-        if [[ $state != "$prev" ]]; then
-            note "job $jid $G_DOT $state"
-            prev="$state"
-        fi
-        if [[ -z $tailpid && -f $logf ]]; then
-            tail -n +1 -f "$logf" & tailpid=$!
-        fi
+        live=0
+        for jid in "$@"; do
+            state="$(squeue -h -j "$jid" -o '%T' 2>/dev/null || true)"
+            [[ -n $state ]] && live=1
+            if [[ -n $state && $state != "${prev[$jid]:-}" ]]; then
+                note "job $jid $G_DOT $state"
+                prev[$jid]="$state"
+            fi
+            if [[ -z ${tailed[$jid]:-} && -f $LOGDIR/sync-$jid.log ]]; then
+                tail -n +1 -f "$LOGDIR/sync-$jid.log" & tailpids+=($!)
+                tailed[$jid]=1
+            fi
+        done
+        (( live )) || break
         sleep 5
     done
-    sleep 1; kill "$tailpid" 2>/dev/null; wait "$tailpid" 2>/dev/null || true
+    sleep 1
+    if (( ${#tailpids[@]} )); then
+        kill "${tailpids[@]}" 2>/dev/null; wait "${tailpids[@]}" 2>/dev/null || true
+    fi
     trap - INT
-    ok "job $jid finished -- re-checking" >&2
+    ok "sync jobs finished -- re-checking" >&2
     STALE=()
     check
 }
@@ -561,18 +604,22 @@ main() {
     [[ -d $IMAGE_DIR ]] || die "image dir not found: $IMAGE_DIR"
     command -v "$SINGULARITY" >/dev/null || die "$SINGULARITY not on PATH"
 
-    # One sync at a time. A queued/running job already holds (or will hold) the
-    # lock; a second submission would just sit on it, so point at the live one
-    # instead. --watch attaches to it.
+    # One sync round at a time. Queued/running jobs already hold (or will
+    # hold) their versions' locks; a second round would only skip those, so
+    # point at the live jobs instead. --watch attaches to them.
     local running=""
     if ! (( force_local )); then
-        running="$(running_sync_job)"
+        running="$(running_sync_jobs)"
         if [[ -n $running ]]; then
-            set -- $running
-            warn "a sync job is already ${2,,} (job $1, ${3:-?} elapsed)"
-            log  "    log: $LOGDIR/sync-$1.log"
-            if (( do_watch )); then watch_job "$1"; return 0; fi
-            (( do_sync )) && die "not submitting a second sync; --watch to follow job $1"
+            local -a live_jids=()
+            local jid state elapsed
+            while read -r jid state elapsed; do
+                warn "a sync job is already ${state,,} (job $jid, ${elapsed:-?} elapsed)"
+                log  "    log: $LOGDIR/sync-$jid.log"
+                live_jids+=("$jid")
+            done <<<"$running"
+            if (( do_watch )); then watch_jobs "${live_jids[@]}"; return 0; fi
+            (( do_sync )) && die "not submitting another sync; --watch to follow job(s) ${live_jids[*]}"
         fi
     fi
 
@@ -590,7 +637,7 @@ main() {
     fi
 
     # Covers `die` inside pull_one, which exits rather than returning.
-    trap 'rm -f "$IMAGE_DIR"/.rstudio-*.'"$$"'.partial.sif' EXIT
+    trap 'rm -f "$IMAGE_DIR"/.rstudio-*.'"$RUN_TOKEN"'.partial.sif' EXIT
 
     if (( do_manifest )); then rebuild_manifest; return 0; fi
 
@@ -619,14 +666,12 @@ main() {
     else
         command -v sbatch >/dev/null || die "sbatch not found; re-run with --local inside an allocation"
         sync_sbatch "${STALE[@]}"
-        if [[ -n $SYNC_JID ]]; then
-            if (( do_watch )); then
-                watch_job "$SYNC_JID"
-            elif _tty; then
-                local reply
-                read -r -p "  Watch it? [y/N]: " reply </dev/tty
-                [[ ${reply:-n} =~ ^[Yy] ]] && watch_job "$SYNC_JID"
-            fi
+        if (( do_watch )); then
+            watch_jobs "${SYNC_JIDS[@]}"
+        elif _tty; then
+            local reply
+            read -r -p "  Watch them? [y/N]: " reply </dev/tty
+            [[ ${reply:-n} =~ ^[Yy] ]] && watch_jobs "${SYNC_JIDS[@]}"
         fi
     fi
 }

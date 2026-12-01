@@ -213,15 +213,15 @@ hard error, because R would ignore it silently.
 
 ```bash
 sync_images                  # check; on a terminal, offers to pull if stale
-sync_images --sync           # pull whatever is stale (submits an sbatch job)
-sync_images --watch          # follow the running/submitted sync job's log
+sync_images --sync           # pull whatever is stale (one sbatch job per version, in parallel)
+sync_images --watch          # follow the running/submitted sync jobs' logs
 sync_images --help           # the rest (--check, --local, --image-dir, --manifest)
 ```
 
 Every run says where it operates (your `RSTUDIO_IMAGE_DIR` — never the current
 directory), your maintainer/consumer role, and per image: version, status, and
 how long ago it was pulled. Stale images on a terminal end with an offer to
-pull; if a sync job is already running you're pointed at it instead of
+pull; if sync jobs are already running you're pointed at them instead of
 double-submitting.
 
 <p align="center">
